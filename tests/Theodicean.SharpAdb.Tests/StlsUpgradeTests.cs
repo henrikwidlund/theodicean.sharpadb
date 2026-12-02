@@ -158,6 +158,92 @@ public class StlsUpgradeTests
     }
 
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task UpgradeToTlsFailureClosesInnerStreamOnlyWhenOwned(bool ownsStream)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        // Server reads the ClientHello, then closes, so the client handshake fails.
+        var serverTask = Task.Run(async () =>
+        {
+            using var serverSocket = await listener.AcceptSocketAsync(timeout.Token);
+            var buffer = new byte[4096];
+            await serverSocket.ReceiveAsync(buffer, SocketFlags.None, timeout.Token);
+        }, CancellationToken.None);
+
+        using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await clientSocket.ConnectAsync(IPAddress.Loopback, port, timeout.Token);
+        await using var rawStream = new NetworkStream(clientSocket, ownsSocket: false);
+        await using var transport = new StreamAdbTransport(rawStream, ownsStream);
+
+        using var clientKey = AdbAuthKey.Generate("client@host");
+        using var clientCert = clientKey.CreateSelfSignedCertificate();
+
+        var ex = await Assert.That(async () => await transport.UpgradeToTlsAsync(clientCert, timeout.Token)).Throws<Exception>();
+        await Assert.That(ex is IOException or System.Security.Authentication.AuthenticationException).IsTrue();
+        await Assert.That(transport.IsTls).IsFalse();
+        // The true case shows that the failed SslStream was disposed. The false case only checks
+        // that the inner stream stays open, because the failed SslStream cannot be reached.
+        await Assert.That(rawStream.CanRead).IsEqualTo(!ownsStream);
+
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    /// <remarks>
+    /// Skipped on macOS when UseNetworkFramework is on, for the same reason as
+    /// <see cref="ConnectNegotiatesStlsAndContinuesEncrypted"/>.
+    /// </remarks>
+    [Test]
+    public async Task DisposeAfterTlsUpgradeClosesTlsButNotUnownedInnerStream()
+    {
+        if (OperatingSystem.IsMacOS() && NetworkFrameworkSwitch.IsEnabled)
+            Skip.Test("Handshake with the in-process SslStream server does not finish on macOS when UseNetworkFramework is on. See this test's remarks.");
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var serverKey = AdbAuthKey.Generate("device@host");
+        using var serverCert = serverKey.CreateSelfSignedCertificate("CN=adbd");
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var serverSocket = await listener.AcceptSocketAsync(timeout.Token);
+            await using var ssl = new SslStream(new NetworkStream(serverSocket, ownsSocket: false), leaveInnerStreamOpen: false);
+            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = serverCert,
+                ClientCertificateRequired = true,
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13 | System.Security.Authentication.SslProtocols.Tls12
+            }, timeout.Token);
+        }, CancellationToken.None);
+
+        using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await clientSocket.ConnectAsync(IPAddress.Loopback, port, timeout.Token);
+        await using var rawStream = new NetworkStream(clientSocket, ownsSocket: false);
+        await using var transport = new StreamAdbTransport(rawStream, ownsStream: false);
+
+        using var clientKey = AdbAuthKey.Generate("client@host");
+        using var clientCert = clientKey.CreateSelfSignedCertificate();
+        await transport.UpgradeToTlsAsync(clientCert, timeout.Token);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+        await Assert.That(transport.IsTls).IsTrue();
+        var ssl = (SslStream)transport.CurrentStream;
+
+        await transport.DisposeAsync();
+
+        await Assert.That(async () => await ssl.ReadAsync(new byte[1])).ThrowsExactly<ObjectDisposedException>();
+        await Assert.That(rawStream.CanRead).IsTrue();
+    }
+
+    [Test]
     public async Task GeneratedCertificateContainsPublicKey()
     {
         using var key = AdbAuthKey.Generate();

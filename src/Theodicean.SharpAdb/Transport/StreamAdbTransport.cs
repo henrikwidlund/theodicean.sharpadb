@@ -42,10 +42,16 @@ public sealed class StreamAdbTransport : IAdbTransport
     public uint MaxInboundPayload { get; set; } = AdbProtocolConstants.MaxPayload;
 
     /// <summary>
+    /// Stream that packets are read from and written to. For tests.
+    /// </summary>
+    internal Stream CurrentStream => _stream;
+
+    /// <summary>
     /// Initializes a new instance that wraps an existing duplex stream as an ADB transport.
     /// </summary>
     /// <param name="stream">Stream to read/write ADB packets on.</param>
-    /// <param name="ownsStream">When <see langword="true"/>, disposing this transport disposes the inner stream.</param>
+    /// <param name="ownsStream">When <see langword="true"/>, disposing this transport disposes the inner stream.
+    /// When <see langword="false"/>, the inner stream stays open; a TLS layer added by <see cref="UpgradeToTlsAsync"/> is still disposed.</param>
     /// <param name="verifyChecksum">When <see langword="true"/>, validate the legacy sum-of-bytes checksum on inbound payloads.</param>
     public StreamAdbTransport(Stream stream, bool ownsStream = true, bool verifyChecksum = false)
     {
@@ -81,24 +87,25 @@ public sealed class StreamAdbTransport : IAdbTransport
     /// Upgrade the underlying stream to TLS after exchanging STLS packets. Caller must guarantee
     /// no extra packet bytes are pending — protocol enforces this since both sides wait for the
     /// TLS ClientHello before sending more ADB frames.
+    /// If the handshake fails, the transport cannot be used again; the inner stream is closed
+    /// when this transport owns it.
     /// </summary>
     public async ValueTask UpgradeToTlsAsync(X509Certificate2 clientCertificate, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(clientCertificate);
-        if (IsTls)
-            throw new InvalidOperationException("Transport already upgraded to TLS");
 
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
+            if (IsTls)
+                throw new InvalidOperationException("Transport already upgraded to TLS");
+
             // Spec: STLS must be the last ADB frame before TLS ClientHello on either side.
             // If our peer queued anything after the STLS frame those bytes will get fed into
             // SslStream as bogus TLS records. Catch obvious cases of that and fail fast.
             if (_stream is NetworkStream { DataAvailable: true } ns)
                 throw new InvalidDataException(
                     string.Create(CultureInfo.InvariantCulture, $"Refusing TLS upgrade: {ns.Socket.Available} bytes pending on transport (peer violated STLS framing)"));
-
-            var ssl = new SslStream(_stream, leaveInnerStreamOpen: false);
 
             var opts = new SslClientAuthenticationOptions
             {
@@ -109,7 +116,18 @@ public sealed class StreamAdbTransport : IAdbTransport
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true /* device uses self-signed cert */
             };
 
-            await ssl.AuthenticateAsClientAsync(opts, cancellationToken);
+            var ssl = new SslStream(_stream, leaveInnerStreamOpen: !_ownsStream);
+            try
+            {
+                await ssl.AuthenticateAsClientAsync(opts, cancellationToken);
+            }
+            catch
+            {
+                // The transport cannot be used after a failed handshake. Disposing frees native
+                // TLS state now and closes the inner stream only if this transport owns it.
+                await ssl.DisposeAsync();
+                throw;
+            }
 
             _stream = ssl;
             IsTls = true;
@@ -207,7 +225,9 @@ public sealed class StreamAdbTransport : IAdbTransport
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        if (_ownsStream)
+        // After a TLS upgrade, _stream is the SslStream. It leaves the inner stream open when
+        // this transport does not own it.
+        if (_ownsStream || IsTls)
             await _stream.DisposeAsync();
 
         _writeLock.Dispose();
