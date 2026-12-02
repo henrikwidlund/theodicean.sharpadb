@@ -16,6 +16,10 @@
     </ItemGroup>
 
     <ItemGroup>
+        <Compile Include="..\Shared\NetworkFrameworkSwitch.cs" Link="Shared\NetworkFrameworkSwitch.cs" />
+    </ItemGroup>
+
+    <ItemGroup>
         <ProjectReference Include="..\..\src\Theodicean.SharpAdb\Theodicean.SharpAdb.csproj" />
     </ItemGroup>
 

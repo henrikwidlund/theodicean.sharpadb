@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Theodicean.SharpAdb.Auth;
 using Theodicean.SharpAdb.Pairing;
 using Theodicean.SharpAdb.Services;
+using Theodicean.SharpAdb.TestShared;
 
 namespace Theodicean.SharpAdb.IntegrationTests;
 
@@ -108,20 +109,11 @@ public class PairingIntegrationTests
     /// (the regular debug port, found from the device/emulator after pairing finishes).
     /// </summary>
     /// <remarks>
-    /// Known to fail on macOS: the wireless-debug connect service requires TLS 1.3, and .NET's
-    /// SslStream client does not offer TLS 1.3 on macOS regardless of configuration — confirmed
-    /// both empirically (packet capture showed a TLS-1.2-shaped ClientHello in every
-    /// EnabledSslProtocols configuration tried) and by a .NET runtime team member
-    /// (github.com/dotnet/runtime/issues/112160: "TLS 1.3 is not supported on macOS due to lack
-    /// of support from the CoreTLS system library"). A BouncyCastle-based replacement was tried
-    /// and does correctly negotiate TLS 1.3, but hit a separate, real BouncyCastle limitation
-    /// (github.com/bcgit/bc-csharp/issues/481: its async Stream methods are sync-over-async,
-    /// wrapping blocking calls in pooled tasks) that deadlocked AdbConnection's long-lived
-    /// background read loop against foreground writes under thread-pool starvation. Fixing that
-    /// properly would need AdbConnection's read loop to stop relying on the shared thread pool for
-    /// its whole lifetime — a real fix, but a bigger, riskier change than this feature warrants
-    /// right now. macOS is therefore not supported for the ongoing-connect leg of wireless
-    /// debugging; pairing itself (this class's other test) is unaffected and works on macOS too.
+    /// On macOS the wireless-debug connect service requires TLS 1.3, which .NET's SslStream
+    /// client only offers there when System.Net.Security.UseNetworkFramework is on (.NET 10+).
+    /// Without the switch, SslStream uses Secure Transport, which has no TLS 1.3. The test is
+    /// skipped on macOS unless the switch is on (AppContext switch or
+    /// DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK).
     /// </remarks>
     [Test]
     public async Task VerifyPairedKeyCanConnect()
@@ -129,8 +121,8 @@ public class PairingIntegrationTests
         if (!Fixture.Available || Fixture.ConnectHost is null)
             Skip.Test("Set ADB_CONNECT_HOST=host:port in addition to the pairing env vars to run this test.");
 
-        if (OperatingSystem.IsMacOS())
-            Skip.Test("Not supported on macOS: .NET's SslStream client cannot negotiate the TLS 1.3 the wireless-debug connect service requires. See this test's remarks.");
+        if (OperatingSystem.IsMacOS() && !NetworkFrameworkSwitch.IsEnabled)
+            Skip.Test("On macOS, set DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1 to run this test. See this test's remarks.");
 
         using var key = AdbAuthKey.Generate("sharpadb-pairing-test@host");
         await AdbPairing.PairAsync(Fixture.Host!, Fixture.Port, Fixture.Code!, key);

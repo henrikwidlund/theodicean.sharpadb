@@ -30,7 +30,7 @@ Working:
 - TCP transport (port 5555 after `adb tcpip`, or any IP:port the device is reachable on)
 - CNXN handshake, banner parsing, max-payload negotiation
 - RSA-2048 authentication (signature path + RSAPUBLICKEY enrollment)
-- STLS upgrade for devices that require TLS on the debug socket. **Not supported on macOS if the device requires TLS 1.3** (see the note under wireless pairing below — the underlying cause is the same .NET/macOS limitation, and it's not specific to wireless connections; any STLS peer that mandates TLS 1.3 hits it). TLS 1.2 STLS peers are unaffected on any platform.
+- STLS upgrade for devices that require TLS on the debug socket. **On macOS, devices that require TLS 1.3 need an opt-in .NET switch** — see [TLS 1.3 on macOS](#tls-13-on-macos). This applies to any STLS peer that requires TLS 1.3, not only wireless debugging. TLS 1.2 STLS peers work on all platforms without the switch.
 - Multiplexed `AdbStream` with the per-write OKAY ack the protocol requires. Tolerates a small burst of unacked inbound WRTEs (queue depth 8, not 1) — real `adbd` was observed occasionally splitting a single logical response across two back-to-back WRTE packets during end-to-end testing against a real emulator, even without the `delayed_ack` feature negotiated
 - `shell,v2,raw:` for interactive commands with separate stdout/stderr and exit code (`AdbShellResult`)
 - `exec:` for raw byte-stream services (e.g. `screencap -p` → PNG bytes); no stdout/stderr split or exit code
@@ -39,7 +39,7 @@ Working:
 - Helpers: reboot, package install/uninstall/list, properties, processes, logcat (raw + parsed), screencap, key events, text input, taps/swipes, app start/stop, port forward
 - Fault propagation from the read loop to open streams and to subsequent `OpenAsync` calls
 - Wireless pairing with the 6-digit PIN (Android 11+, `AdbPairing.PairAsync`): SPAKE2 over Ed25519 (BoringSSL's construction, not the RFC 9382 P-256 variant) plus TLS 1.3 via BouncyCastle (needed for the RFC 5705 exported keying material .NET's own TLS stack doesn't expose). **Validated end-to-end against a real device** on Linux (an Android emulator running genuine AOSP `adbd`/BoringSSL) — pairing, the subsequent `ConnectTcpAsync`, and running a shell command all succeeded repeatedly. `AdbKnownHosts` persists the device GUID pairing returns, for matching against `_adb-tls-connect._tcp` mDNS instance names (mDNS discovery itself is out of scope for this library — bring your own client).
-  - **Pairing succeeding does not mean you can then connect on macOS.** Pairing uses BouncyCastle directly and works fine there, but the *ongoing* connection afterward goes through the same STLS/`SslStream` path noted above, which macOS can't complete against a TLS-1.3-only device. A BouncyCastle-based fix for that path was tried and correctly negotiated TLS 1.3, but hit a separate, real limitation in BouncyCastle's own async API ([bcgit/bc-csharp#481](https://github.com/bcgit/bc-csharp/issues/481): its async `Stream` methods are sync-over-async, each wrapping a blocking call in a pooled task) that deadlocked this library's long-lived background read loop against foreground writes under .NET's thread-pool starvation behavior. For now, **use Linux or Windows to actually connect to a wirelessly-paired device**; macOS can still be used to perform the pairing step itself.
+  - **On macOS, pairing works without changes, but the connection after pairing needs the opt-in switch** described in [TLS 1.3 on macOS](#tls-13-on-macos). Pairing uses BouncyCastle directly. The connection after pairing uses the STLS/`SslStream` path noted above, and the device requires TLS 1.3 there. This connection does not use BouncyCastle TLS, because BouncyCastle's async `Stream` methods are sync-over-async ([bcgit/bc-csharp#481](https://github.com/bcgit/bc-csharp/issues/481)), which can deadlock the background read loop against foreground writes when the thread pool is starved.
 
 Not implemented:
 
@@ -105,7 +105,7 @@ await using var conn = await AdbConnection.ConnectTcpAsync(host, port, [key], op
 // Throws AdbAuthenticationException if the device doesn't already trust the key.
 ```
 
-For Android 11+ devices that only support wireless debugging, pair using the 6-digit code shown under Developer Options → Wireless debugging → "Pair device with pairing code" (equivalent to `adb pair`; validated against Android Simulator — see Status above). **On macOS, pairing works but the subsequent `ConnectTcpAsync` will not** — see the macOS note under Status; use Linux or Windows for the actual connection:
+For Android 11+ devices that only support wireless debugging, pair using the 6-digit code shown under Developer Options → Wireless debugging → "Pair device with pairing code" (equivalent to `adb pair`; validated against Android Simulator — see Status above). **On macOS, the `ConnectTcpAsync` after pairing needs the opt-in switch** described in [TLS 1.3 on macOS](#tls-13-on-macos):
 
 ```csharp
 using Theodicean.SharpAdb.Pairing;
@@ -117,9 +117,43 @@ await AdbKnownHosts.AddAsync(result); // remembers the device GUID for later mDN
 
 // Successful pairing means the device now trusts `key`. Regular connects still go through
 // ConnectTcpAsync against the (separate, frequently-changing) debug port shown on-device or
-// found via _adb-tls-connect._tcp mDNS. Not supported on macOS (see Status).
+// found via _adb-tls-connect._tcp mDNS. On macOS this needs the switch in "TLS 1.3 on macOS".
 await using var conn = await AdbConnection.ConnectTcpAsync("192.168.1.42", 42891, [key]);
 ```
+
+### TLS 1.3 on macOS
+
+By default, .NET's `SslStream` on macOS uses Apple's Secure Transport, which has no TLS 1.3 ([dotnet/runtime#1979](https://github.com/dotnet/runtime/issues/1979)). Devices that require TLS 1.3 after STLS (for example all wireless debugging connections) then fail with `AuthenticationException` (inner `bad protocol version`).
+
+.NET 10 and later have an opt-in switch that makes client-side `SslStream` on macOS use Apple's Network.framework, which supports TLS 1.3. This library does not set the switch. Your app decides. Use one of these:
+
+```xml
+<!-- In the app's executable .csproj. It has no effect in a library project. -->
+<ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.Net.Security.UseNetworkFramework" Value="true" />
+</ItemGroup>
+```
+
+```csharp
+// At startup, before the first TLS connection in the process
+AppContext.SetSwitch("System.Net.Security.UseNetworkFramework", true);
+```
+
+Or set this environment variable for the process that runs your app, before it starts:
+
+```
+DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1
+```
+
+Before you turn it on, know this:
+
+- It applies to the whole process, not only this library. Every client-side `SslStream` and `HttpClient` TLS connection uses Network.framework.
+- With the switch on, only TLS 1.2 and TLS 1.3 are available. TLS 1.0 and 1.1 are not.
+- It has no effect on server-side `SslStream`, on Linux, or on Windows.
+- It is slower. In a loopback test, a small packet round trip took about 120–160 µs instead of 60–90 µs, and bulk data took about 1.3–2 times as long. Over Wi-Fi, the network delay is usually much larger than this difference.
+- .NET marks it as opt-in, so its behavior can change between .NET versions. See [.NET 10 networking improvements](https://devblogs.microsoft.com/dotnet/dotnet-10-networking-improvements/).
+
+Tested on macOS with the switch on: STLS upgrade to a TLS 1.3 server (OpenSSL) with a client certificate, and full-duplex traffic after the upgrade.
 
 ### Finding the debug port via mDNS
 
@@ -220,10 +254,16 @@ If `ADB_KEY_PATH` is unset, the fixture defaults to `~/.android/adbkey` (the sam
 
 For one-time on-device key authorization, set `ADB_RUN_BOOTSTRAP=1` and run the `BootstrapKeyOnDevice` test.
 
-Pairing integration tests need `ADB_PAIR_HOST` and `ADB_PAIR_CODE` (from the device's pairing screen; add `ADB_CONNECT_HOST` to also verify the paired key can connect — skipped on macOS, see Status):
+Pairing integration tests need `ADB_PAIR_HOST` and `ADB_PAIR_CODE` (from the device's pairing screen; add `ADB_CONNECT_HOST` to also verify the paired key can connect — on macOS this test is skipped unless the [TLS 1.3 switch](#tls-13-on-macos) is on):
 
 ```
 ADB_PAIR_HOST=192.168.1.42:37123 ADB_PAIR_CODE=493719 dotnet test tests/Theodicean.SharpAdb.IntegrationTests
+```
+
+On macOS:
+
+```
+DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1 ADB_PAIR_HOST=192.168.1.42:37123 ADB_PAIR_CODE=493719 ADB_CONNECT_HOST=192.168.1.42:42891 dotnet test tests/Theodicean.SharpAdb.IntegrationTests
 ```
 
 ## License

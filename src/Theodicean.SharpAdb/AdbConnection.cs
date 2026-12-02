@@ -193,6 +193,7 @@ public sealed class AdbConnection : IAsyncDisposable
     /// <param name="options">Optional handshake settings.</param>
     /// <param name="cancellationToken">Cancellation for the connect + handshake.</param>
     /// <exception cref="AdbAuthenticationException">Device rejected all keys or required STLS without a key.</exception>
+    /// <exception cref="System.Security.Authentication.AuthenticationException">TLS handshake after STLS failed. On macOS, devices that require TLS 1.3 need the <c>System.Net.Security.UseNetworkFramework</c> switch (see README).</exception>
     // ReSharper disable once UnusedMember.Global
     public static async ValueTask<AdbConnection> ConnectTcpAsync(
         string host, int port,
@@ -249,6 +250,7 @@ public sealed class AdbConnection : IAsyncDisposable
     /// <param name="options">Optional handshake settings.</param>
     /// <param name="cancellationToken">Cancellation for the connect + handshake.</param>
     /// <exception cref="AdbAuthenticationException">Device rejected all keys or required STLS without a key.</exception>
+    /// <exception cref="System.Security.Authentication.AuthenticationException">TLS handshake after STLS failed. On macOS, devices that require TLS 1.3 need the <c>System.Net.Security.UseNetworkFramework</c> switch (see README).</exception>
     public static async ValueTask<AdbConnection> ConnectTcpAsync(
         string host, int port, IReadOnlyList<AdbAuthKey> keys,
         AdbConnectOptions? options = null, CancellationToken cancellationToken = default)
@@ -284,6 +286,8 @@ public sealed class AdbConnection : IAsyncDisposable
     /// <param name="options">Optional handshake settings.</param>
     /// <param name="cancellationToken">Cancellation for the handshake.</param>
     /// <exception cref="AdbAuthenticationException">Device rejected all keys or required STLS without a key.</exception>
+    /// <exception cref="NotSupportedException">Device requested STLS and <paramref name="transport"/> is not a <see cref="StreamAdbTransport"/>.</exception>
+    /// <exception cref="System.Security.Authentication.AuthenticationException">TLS handshake after STLS failed (only with <see cref="StreamAdbTransport"/>). On macOS, devices that require TLS 1.3 need the <c>System.Net.Security.UseNetworkFramework</c> switch (see README).</exception>
     public static async ValueTask<AdbConnection> ConnectAsync(
         IAdbTransport transport, IReadOnlyList<AdbAuthKey> keys,
         AdbConnectOptions? options = null, CancellationToken cancellationToken = default)

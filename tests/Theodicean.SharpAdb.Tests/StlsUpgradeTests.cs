@@ -9,15 +9,24 @@ using System.Threading.Tasks;
 
 using Theodicean.SharpAdb.Auth;
 using Theodicean.SharpAdb.Protocol;
+using Theodicean.SharpAdb.TestShared;
 using Theodicean.SharpAdb.Transport;
 
 namespace Theodicean.SharpAdb.Tests;
 
 public class StlsUpgradeTests
 {
+    /// <remarks>
+    /// Skipped on macOS when System.Net.Security.UseNetworkFramework is on: the handshake between
+    /// the Network.framework client and this in-process SslStream server does not finish. The same
+    /// client works with a TLS 1.2 or TLS 1.3 OpenSSL server, so the cause is on the server side.
+    /// </remarks>
     [Test]
     public async Task ConnectNegotiatesStlsAndContinuesEncrypted()
     {
+        if (OperatingSystem.IsMacOS() && NetworkFrameworkSwitch.IsEnabled)
+            Skip.Test("Handshake with the in-process SslStream server does not finish on macOS when UseNetworkFramework is on. See this test's remarks.");
+
         // Real-loopback TCP because SslStream needs a bidirectional stream that supports proper
         // half-close + flushing semantics. The in-memory pair used by other tests doesn't.
         using var listener = new TcpListener(IPAddress.Loopback, 0);
